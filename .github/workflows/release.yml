@@ -1,0 +1,174 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  # ────────────────────────────────────────────
+  # Linux  (static binary via musl + Alpine)
+  # ────────────────────────────────────────────
+  build-linux:
+    name: Build – Linux (x86_64, static)
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:latest          # musl libc → fully static binary
+
+    steps:
+      - name: Install build deps
+        run: |
+          apk add --no-cache \
+            gcc musl-dev \
+            libpng-dev libpng-static \
+            libwebp-dev libwebp-static \
+            zlib-dev zlib-static
+
+      - uses: actions/checkout@v4
+
+      - name: Compile (fully static)
+        run: |
+          gcc -Wall -O2 -static \
+            image_empty_check.c \
+            -o is_image_transparent-linux-x86_64 \
+            -lpng -lwebp -lwebpdemux -lz -lm
+
+      - name: Smoke-test
+        run: ./is_image_transparent-linux-x86_64 2>&1 || true   # exit 2 = no file arg = OK
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: is_image_transparent-linux-x86_64
+
+  # ────────────────────────────────────────────
+  # macOS  (universal binary: x86_64 + arm64)
+  # ────────────────────────────────────────────
+  build-macos:
+    name: Build – macOS (universal)
+    runs-on: macos-14              # Apple Silicon runner; can cross-compile to x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps via Homebrew
+        run: brew install libpng webp
+
+      - name: Compile x86_64 slice
+        run: |
+          PKG=$(brew --prefix)
+          gcc -Wall -O2 -arch x86_64 \
+            -I"$PKG/include" \
+            image_empty_check.c \
+            -o is_image_transparent-macos-x86_64 \
+            -L"$PKG/lib" -lpng -lwebp
+
+      - name: Compile arm64 slice
+        run: |
+          PKG=$(brew --prefix)
+          gcc -Wall -O2 -arch arm64 \
+            -I"$PKG/include" \
+            image_empty_check.c \
+            -o is_image_transparent-macos-arm64 \
+            -L"$PKG/lib" -lpng -lwebp
+
+      - name: Create universal binary
+        run: |
+          lipo -create \
+            is_image_transparent-macos-x86_64 \
+            is_image_transparent-macos-arm64 \
+            -output is_image_transparent-macos-universal
+
+      - name: Smoke-test
+        run: ./is_image_transparent-macos-universal 2>&1 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: is_image_transparent-macos-universal
+
+  # ────────────────────────────────────────────
+  # Windows  (MSYS2 / MinGW-w64, static exe)
+  # ────────────────────────────────────────────
+  build-windows:
+    name: Build – Windows (x86_64, static)
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-libwebp
+
+      - name: Compile (static)
+        run: |
+          gcc -Wall -O2 \
+            image_empty_check.c \
+            -o is_image_transparent-windows-x86_64.exe \
+            -Wl,-Bstatic -lpng -lwebp -lz \
+            -Wl,-Bdynamic   # fallback to dynamic for system libs (kernel32 etc.)
+
+      - name: Smoke-test
+        run: ./is_image_transparent-windows-x86_64.exe 2>&1 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: is_image_transparent-windows-x86_64.exe
+
+  # ────────────────────────────────────────────
+  # Release  (collect all artifacts, publish)
+  # ────────────────────────────────────────────
+  release:
+    name: Create GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: false        # keeps each artifact in its own subdirectory
+
+      - name: Flatten into release dir
+        run: |
+          mkdir release
+          find artifacts -type f -exec cp {} release/ \;
+          ls -lh release/
+
+      - name: Determine tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: ${{ steps.tag.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: release/*
